@@ -231,6 +231,12 @@ const COMMON_INPUT_ARGS = [
   "1",
 ];
 
+// Every FFmpeg thread must come from the fixed pthread pool (see the Dockerfile).
+// Keep FFmpeg's own threading at 1: an output "-threads" also sets the thread
+// count of its filter graphs, and without it they default to one thread per
+// core, exhausting the pool. x264 gets its threads via -x264-params instead.
+const OUTPUT_THREAD_ARGS = ["-threads", "1"];
+
 const AUDIO_AAC_ARGS = ["-c:a", "aac", "-b:a", "192k"];
 const NO_AUDIO_ARGS = ["-an"];
 
@@ -246,6 +252,7 @@ function remuxArgs(inputName, outputName, audioArgs) {
     "-c:v",
     "copy",
     ...audioArgs,
+    ...OUTPUT_THREAD_ARGS,
     "-movflags",
     "+faststart",
     outputName,
@@ -267,9 +274,10 @@ function encodeArgs(inputName, outputName, audioArgs, encodeThreads) {
     "20",
     "-pix_fmt",
     "yuv420p",
-    "-threads",
-    encodeThreads,
+    "-x264-params",
+    `threads=${encodeThreads}`,
     ...audioArgs,
+    ...OUTPUT_THREAD_ARGS,
     "-movflags",
     "+faststart",
     outputName,
