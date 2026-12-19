@@ -42,7 +42,7 @@ const OFFSCREEN_ONLY_TYPES = new Set([
   "frameit-start-recording",
   "frameit-pause-recording",
   "frameit-resume-recording",
-  "frameit-fade-soundtrack",
+  "frameit-fade-audio",
   "frameit-stop-recording",
   "frameit-discard",
 ]);
@@ -66,6 +66,8 @@ let videoBitsPerSecond = DEFAULT_VIDEO_BITS;
 let audioBitsPerSecond = DEFAULT_AUDIO_BITS;
 let soundtrackBuffer = null;
 let soundtrackGain = null;
+/** Tab + microphone audio on its way into the recording (faded at the end). */
+let liveAudioGain = null;
 let soundtrackSource = null;
 let soundtrackLoop = false;
 let soundtrackOffset = 0;
@@ -147,9 +149,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
 
-  if (message.type === "frameit-fade-soundtrack") {
+  if (message.type === "frameit-fade-audio") {
     try {
-      fadeSoundtrackPlayback(message.durationSec);
+      fadeRecordedAudio(message.durationSec);
       sendResponse({ ok: true });
     } catch (error) {
       sendResponse({ ok: false, error: String(error?.message || error) });
@@ -373,16 +375,21 @@ async function acquireStream(
   if (hasTabAudio || hasMicrophoneAudio || soundtrackBuffer) {
     if (!audioContext) audioContext = new AudioContext();
     recordingDestination = audioContext.createMediaStreamDestination();
+    if (hasTabAudio || hasMicrophoneAudio) {
+      liveAudioGain = audioContext.createGain();
+      liveAudioGain.gain.value = 1;
+      liveAudioGain.connect(recordingDestination);
+    }
 
     if (hasTabAudio) {
       const tabSource = audioContext.createMediaStreamSource(tabCaptureStream);
-      tabSource.connect(recordingDestination);
+      tabSource.connect(liveAudioGain);
       // Tab capture mutes the page, so play it back locally. Screen capture does not.
       if (!captureDisplay) tabSource.connect(audioContext.destination);
     }
     if (hasMicrophoneAudio) {
       const microphoneSource = audioContext.createMediaStreamSource(microphoneStream);
-      microphoneSource.connect(recordingDestination);
+      microphoneSource.connect(liveAudioGain);
     }
     if (soundtrackBuffer) {
       soundtrackGain = audioContext.createGain();
@@ -885,17 +892,28 @@ function defaultRecorderMime() {
 }
 
 function startSoundtrackPlayback() {
+  resetGain(liveAudioGain, 1);
   if (!soundtrackBuffer || !audioContext || !soundtrackGain) return;
-  resetSoundtrackGain(1);
+  resetGain(soundtrackGain, 1);
   soundtrackOffset = 0;
   playSoundtrackFrom(0);
 }
 
-function fadeSoundtrackPlayback(durationSec) {
-  if (!soundtrackGain || !audioContext) return;
+/**
+ * Fade everything that goes into the recording (soundtrack, tab audio and
+ * microphone) to silence over durationSec, so the end is not cut off. Local
+ * playback of the tab stays at full volume; the soundtrack fades for both.
+ */
+function fadeRecordedAudio(durationSec) {
+  fadeGain(soundtrackGain, durationSec);
+  fadeGain(liveAudioGain, durationSec);
+}
+
+function fadeGain(gainNode, durationSec) {
+  if (!gainNode || !audioContext) return;
   const duration = Math.max(0, Number(durationSec) || 0);
   const now = audioContext.currentTime;
-  const param = soundtrackGain.gain;
+  const param = gainNode.gain;
   param.cancelScheduledValues(now);
   const current = Number.isFinite(param.value) ? Math.max(param.value, 0) : 1;
   param.setValueAtTime(Math.max(current, 0.0001), now);
@@ -907,10 +925,10 @@ function fadeSoundtrackPlayback(durationSec) {
   param.setValueAtTime(0, now + duration);
 }
 
-function resetSoundtrackGain(value) {
-  if (!soundtrackGain || !audioContext) return;
+function resetGain(gainNode, value) {
+  if (!gainNode || !audioContext) return;
   const now = audioContext.currentTime;
-  const param = soundtrackGain.gain;
+  const param = gainNode.gain;
   param.cancelScheduledValues(now);
   param.setValueAtTime(value, now);
 }
@@ -1005,6 +1023,14 @@ function cleanup() {
       // ignore
     }
     soundtrackGain = null;
+  }
+  if (liveAudioGain) {
+    try {
+      liveAudioGain.disconnect();
+    } catch (_error) {
+      // ignore
+    }
+    liveAudioGain = null;
   }
   recordingDestination = null;
 
