@@ -19,8 +19,14 @@ const LINKEDIN_NATIVE_MIME_CANDIDATES = [
   "video/mp4;codecs=avc1.4D401F,mp4a.40.2",
 ];
 
-/** High-quality WebM source for FFmpeg → H.264/AAC MP4 (local builds only). */
+/**
+ * WebM source for FFmpeg → H.264/AAC MP4 (local builds only). H.264-in-WebM
+ * comes first: FFmpeg then only remuxes the video (-c:v copy) instead of
+ * re-encoding it. VP9/VP8 fall back to a full x264 encode.
+ */
 const LINKEDIN_WEBM_MIME_CANDIDATES = [
+  "video/webm;codecs=h264,opus",
+  "video/webm;codecs=avc1,opus",
   "video/webm;codecs=vp9,opus",
   "video/webm;codecs=vp8,opus",
   "video/webm",
@@ -544,7 +550,7 @@ function reportTranscodeDebug(message, detail) {
   }
 }
 
-function transcodeWebmToMp4(blob, durationSec) {
+function transcodeWebmToMp4(blob, durationSec, videoCodec) {
   return new Promise(async (resolve, reject) => {
     let worker;
     let settled = false;
@@ -564,6 +570,7 @@ function transcodeWebmToMp4(blob, durationSec) {
       reportTranscodeDebug("starting transcode worker", {
         blobSize: blob.size,
         blobType: blob.type,
+        videoCodec: videoCodec || null,
         workerUrl: FFMPEG_WORKER_URL,
         hasSAB: typeof SharedArrayBuffer !== "undefined",
         crossOriginIsolated: Boolean(globalThis.crossOriginIsolated),
@@ -620,6 +627,7 @@ function transcodeWebmToMp4(blob, durationSec) {
           type: "transcode",
           buffer: inputBuffer,
           durationSec: Number(durationSec) || null,
+          videoCodec: videoCodec || null,
         },
         [inputBuffer]
       );
@@ -772,7 +780,7 @@ async function stopRecording(filename, durationSec) {
   if (needsLinkedInTranscode(mimeType)) {
     reportTranscodeProgress(0.01, "Converting to MP4…");
     try {
-      blob = await transcodeWebmToMp4(blob, durationSec);
+      blob = await transcodeWebmToMp4(blob, durationSec, videoCodec);
       finalMime = "video/mp4";
       videoCodec = "h264";
       finalFilename = replaceFilenameExtension(filename, ".mp4");
@@ -827,7 +835,7 @@ async function detectVideoCodec(blob, mimeType) {
     const bytes = await blob.slice(0, 4 * 1024 * 1024).arrayBuffer();
     const metadata = new TextDecoder("latin1").decode(bytes);
     const signatures = [
-      [/\b(?:avc1|avc3)\b/i, "h264"],
+      [/\b(?:avc1|avc3)\b|V_MPEG4\/ISO\/AVC/i, "h264"],
       [/\b(?:vp09|V_VP9)\b/i, "vp9"],
       [/\b(?:vp08|V_VP8)\b/i, "vp8"],
       [/\b(?:av01|V_AV1)\b/i, "av1"],
@@ -844,7 +852,9 @@ function codecFromMimeType(mimeType) {
   if (!codecs) return "";
 
   for (const codec of codecs.toLowerCase().split(",").map((value) => value.trim())) {
-    if (codec.startsWith("avc1") || codec.startsWith("avc3")) return "h264";
+    if (codec.startsWith("avc1") || codec.startsWith("avc3") || codec === "h264") {
+      return "h264";
+    }
     if (codec.startsWith("vp9") || codec.startsWith("vp09")) return "vp9";
     if (codec.startsWith("vp8") || codec.startsWith("vp08")) return "vp8";
     if (codec.startsWith("av01")) return "av1";
