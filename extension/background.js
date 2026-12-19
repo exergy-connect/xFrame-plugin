@@ -1118,7 +1118,7 @@ async function playOutroIfNeeded() {
   if (!session || session.phase === "outro") {
     if (session?.phase === "outro") {
       const remaining = Math.max(0, (session.outroEndsAt || 0) - Date.now());
-      await startSoundtrackFade(remaining / 1000);
+      await startAudioFade(remaining / 1000);
       await waitOutroMs(remaining);
     }
     return Boolean(session);
@@ -1150,7 +1150,7 @@ async function playOutroIfNeeded() {
     // Overlay may be unavailable; still hold the duration so the end is stable.
   }
 
-  await startSoundtrackFade(durationMs / 1000);
+  await startAudioFade(durationMs / 1000);
   await waitOutroMs(Math.max(0, session.outroEndsAt - Date.now()));
   return Boolean(session);
 }
@@ -1163,15 +1163,22 @@ async function fadeSoundtrackIfNeeded() {
     await resumeSession();
   }
   if (!session || session.phase !== "recording") return;
-  await startSoundtrackFade(DEFAULT_SOUNDTRACK_FADE_SEC);
+  await startAudioFade(DEFAULT_SOUNDTRACK_FADE_SEC);
   await waitOutroMs(DEFAULT_SOUNDTRACK_FADE_SEC * 1000);
 }
 
-async function startSoundtrackFade(durationSec) {
-  if (!session?.includeSoundtrack) return;
+function sessionRecordsAudio() {
+  return Boolean(
+    session?.includeAudio || session?.includeMicrophone || session?.includeSoundtrack
+  );
+}
+
+/** Fade all recorded audio (soundtrack, tab, microphone) to silence. */
+async function startAudioFade(durationSec) {
+  if (!sessionRecordsAudio()) return;
   try {
     await sendToOffscreen({
-      type: "frameit-fade-soundtrack",
+      type: "frameit-fade-audio",
       durationSec,
     });
   } catch (_error) {
