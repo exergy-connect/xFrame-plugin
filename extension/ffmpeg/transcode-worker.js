@@ -3,7 +3,17 @@
 const CORE_JS = "ffmpeg-to_mp4.js";
 const CORE_WASM = new URL("ffmpeg-to_mp4.wasm", self.location.href).href;
 
+// x264 frame threads. Must stay within the PTHREAD_POOL_SIZE budget in
+// ffmpeg/Dockerfile (pipeline threads + encode threads + 1 lookahead thread).
+const MAX_ENCODE_THREADS = 4;
+
 let corePromise = null;
+
+function encodeThreadCount() {
+  const cores = Number(self.navigator?.hardwareConcurrency) || 1;
+  // Leave one core for the decoder/filter threads and the rest of the browser.
+  return Math.max(1, Math.min(MAX_ENCODE_THREADS, cores - 1));
+}
 
 function debug(message, detail) {
   const payload = {
@@ -210,72 +220,86 @@ function runMain(core, args) {
   return { exitCode, logs: consumeLogs(core) };
 }
 
-async function transcode(inputBuffer, durationSec) {
+const COMMON_INPUT_ARGS = [
+  "-y",
+  "-nostats",
+  "-stats_period",
+  "0.25",
+  "-progress",
+  "/dev/stderr",
+  "-threads:v",
+  "1",
+];
+
+const AUDIO_AAC_ARGS = ["-c:a", "aac", "-b:a", "192k"];
+const NO_AUDIO_ARGS = ["-an"];
+
+function remuxArgs(inputName, outputName, audioArgs) {
+  // H.264 source: keep the recorded video bitstream and timestamps as-is.
+  return [
+    ...COMMON_INPUT_ARGS,
+    "-i",
+    inputName,
+    "-map",
+    "0:v:0",
+    ...(audioArgs === NO_AUDIO_ARGS ? [] : ["-map", "0:a:0?"]),
+    "-c:v",
+    "copy",
+    ...audioArgs,
+    "-movflags",
+    "+faststart",
+    outputName,
+  ];
+}
+
+function encodeArgs(inputName, outputName, audioArgs, encodeThreads) {
+  return [
+    ...COMMON_INPUT_ARGS,
+    "-i",
+    inputName,
+    "-vf",
+    "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "veryfast",
+    "-crf",
+    "20",
+    "-pix_fmt",
+    "yuv420p",
+    "-threads",
+    encodeThreads,
+    ...audioArgs,
+    "-movflags",
+    "+faststart",
+    outputName,
+  ];
+}
+
+async function transcode(inputBuffer, durationSec, videoCodec) {
   const inputName = "input.webm";
   const outputName = "output.mp4";
   const inputData = new Uint8Array(inputBuffer);
-  debug("transcode: input ready", { bytes: inputData.byteLength });
+  const encodeThreads = String(encodeThreadCount());
+  const canRemux = String(videoCodec || "").toLowerCase() === "h264";
+  debug("transcode: input ready", {
+    bytes: inputData.byteLength,
+    videoCodec: videoCodec || null,
+    canRemux,
+    encodeThreads,
+  });
 
+  // Remux attempts are cheap (no video encode), so try them first for H.264
+  // sources; if the bitstream cannot be copied, fall back to a full encode.
   const attempts = [
-    [
-      "-y",
-      "-nostats",
-      "-stats_period",
-      "0.25",
-      "-progress",
-      "/dev/stderr",
-      "-threads:v",
-      "1",
-      "-i",
-      inputName,
-      "-vf",
-      "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30",
-      "-c:v",
-      "libx264",
-      "-preset",
-      "veryfast",
-      "-crf",
-      "20",
-      "-pix_fmt",
-      "yuv420p",
-      "-threads",
-      "1",
-      "-c:a",
-      "aac",
-      "-b:a",
-      "192k",
-      "-movflags",
-      "+faststart",
-      outputName,
-    ],
-    [
-      "-y",
-      "-nostats",
-      "-stats_period",
-      "0.25",
-      "-progress",
-      "/dev/stderr",
-      "-threads:v",
-      "1",
-      "-i",
-      inputName,
-      "-vf",
-      "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30",
-      "-c:v",
-      "libx264",
-      "-preset",
-      "veryfast",
-      "-crf",
-      "20",
-      "-pix_fmt",
-      "yuv420p",
-      "-threads",
-      "1",
-      "-an",
-      "-movflags",
-      "+faststart",
-      outputName,
-    ],
+    ...(canRemux
+      ? [
+          remuxArgs(inputName, outputName, AUDIO_AAC_ARGS),
+          remuxArgs(inputName, outputName, NO_AUDIO_ARGS),
+        ]
+      : []),
+    encodeArgs(inputName, outputName, AUDIO_AAC_ARGS, encodeThreads),
+    encodeArgs(inputName, outputName, NO_AUDIO_ARGS, encodeThreads),
   ];
 
   let lastError = null;
@@ -385,7 +409,7 @@ self.onmessage = async (event) => {
       progress: 0.02,
       label: "Preparing conversion…",
     });
-    await transcode(data.buffer, data.durationSec);
+    await transcode(data.buffer, data.durationSec, data.videoCodec);
   } catch (error) {
     debug("worker: transcode failed", {
       error: String(error?.message || error),
